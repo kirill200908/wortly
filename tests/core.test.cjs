@@ -96,18 +96,42 @@ test('strict pair keys preserve distinct letters, case, spacing, and literal sep
   assert.notEqual(C.pairKey('guten  Tag','привет'),C.pairKey('guten Tag','привет'));
   assert.equal(C.pairKey(' Haus ',' дом '),C.pairKey('Haus','дом'));
 });
-test('practice omits ambiguous duplicate prompts without merging their saved answers',()=>{
+test('practice groups keep every exact meaning of a shared prompt',()=>{
   const bank=C.makeWord('die Bank','банк'),bench=C.makeWord('die Bank','скамья'),house=C.makeWord('das Haus','дом / жилище'),building=C.makeWord('das Gebäude','жилище'),pool=[bank,bench,house,building];
-  assert.deepEqual(C.uniquePrompts(pool).map(w=>w.id),[bank.id,house.id,building.id]);
+  const grouped=C.groupWords(pool);assert.equal(grouped.length,3);assert.deepEqual(grouped[0].meanings.map(meaning=>meaning.text),['банк','скамья']);
+  assert.deepEqual(grouped[0].words.map(word=>word.id),[bank.id,bench.id]);
   assert.equal(C.checkAnswer(bench.ru,bank.ru),false);
   assert.equal(C.checkAnswer(building.ru,house.ru),false);
   assert.equal(pool.length,4);
   const sameRussian=C.makeWord('das Heim','жилище');
-  assert.deepEqual(C.uniquePrompts([building,sameRussian],'ru-de').map(w=>w.id),[building.id]);
+  assert.equal(C.groupWords([building,sameRussian],'ru-de')[0].meanings.length,2);
 });
-test('due priority is applied before removing duplicate practice prompts',()=>{
+test('due priority selects whole groups before applying the pair budget',()=>{
   const now=Date.now(),early={...C.makeWord('die Bank','банк'),attempts:1,level:2,due:now+C.DAY,lastSeen:now},due={...C.makeWord('die Bank','скамья'),attempts:1,level:1,due:now-1,lastSeen:now-C.DAY},fresh=C.makeWord('das Haus','дом');
-  const pool=C.uniquePrompts(C.queue([early,fresh,due],now,3));
-  assert.deepEqual(pool.map(w=>w.id),[due.id,fresh.id]);
-  assert.equal(pool[0].ru,'скамья');
+  const groups=C.practiceGroups([early,fresh,due],'de-ru',now,1);
+  assert.equal(groups.length,1);assert.deepEqual(groups[0].words.map(w=>w.id),[due.id,early.id]);
+});
+test('retry expands one missed id into the complete prompt group',()=>{
+  const a=C.makeWord('die Bank','банк'),b=C.makeWord('die Bank','скамья'),other=C.makeWord('Haus','дом');
+  const groups=C.practiceGroups([a,b,other],'de-ru',Date.now(),1,[b.id]);
+  assert.equal(groups.length,1);assert.deepEqual(groups[0].words.map(w=>w.id),[a.id,b.id]);
+});
+test('group grading accepts any order but duplicate input cannot cover another meaning',()=>{
+  const a=C.makeWord('die Bank','банк'),b=C.makeWord('die Bank','скамья'),group=C.groupWords([a,b])[0];
+  assert.deepEqual(C.gradeGroup(group,['скамья',' банк ']),[{id:a.id,correct:true},{id:b.id,correct:true}]);
+  assert.deepEqual(C.gradeGroup(group,['банк','банк']),[{id:a.id,correct:true},{id:b.id,correct:false}]);
+  assert.deepEqual(C.gradeGroup(group,['Банк','скамья']),[{id:a.id,correct:false},{id:b.id,correct:true}]);
+});
+test('choice grades exact selected meanings separately and rejects impossible over-selection',()=>{
+  const a=C.makeWord('die Bank','банк'),b=C.makeWord('die Bank','скамья'),group=C.groupWords([a,b])[0];
+  assert.deepEqual(C.gradeChoices(group,['банк']),[{id:a.id,correct:true},{id:b.id,correct:false}]);
+  assert.deepEqual(C.gradeChoices(group,['банк','дом']),[{id:a.id,correct:true},{id:b.id,correct:false}]);
+  assert.equal(C.gradeChoices(group,['банк','скамья','дом']).some(result=>result.correct),false);
+  assert.equal(C.gradeChoices(group,['банк','банк']).some(result=>result.correct),false);
+});
+test('matching rounds never cut an entire prompt group at the board boundary',()=>{
+  const words=[C.makeWord('A','x'),C.makeWord('A','y'),C.makeWord('A','z'),C.makeWord('B','z'),C.makeWord('B','q')],groups=C.groupWords(words);
+  const batches=C.matchBatches(groups,4);
+  assert.deepEqual(batches,[words.slice(0,3).map(w=>w.id),words.slice(3).map(w=>w.id)]);
+  assert.deepEqual(C.matchBatches([C.groupWords(Array.from({length:5},(_,i)=>C.makeWord('A',String(i))))[0]],4)[0].length,5);
 });
