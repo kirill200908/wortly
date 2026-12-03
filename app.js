@@ -47,12 +47,12 @@
   }
   let page = 'overview', filter = 'all', search = '', deckFilter = 'all', tablePage = 0;
   let settings = {deck:'all',direction:'de-ru',count:10};
-  let session = null, toastTimer, pendingConfirm;
+  let session = null, toastTimer, pendingConfirm, typingFocus = 0;
   const main = $('#main-content');
   const names = {overview:'Обзор',dictionary:'Мой словарь',practice:'Тренировка',progress:'Мой прогресс'};
   const modes = [
     {id:'cards',icon:'layers',title:'Карточки',desc:'Вспомни перевод и переверни карточку.',tag:'Знакомство',time:'Без спешки'},
-    {id:'choice',icon:'choices',title:'Выбери перевод',desc:'Один правильный ответ из нескольких.',tag:'Быстрый старт',time:'≈ 3 минуты'},
+    {id:'choice',icon:'choices',title:'Выбери перевод',desc:'Отметь все сохранённые значения слова.',tag:'Быстрый старт',time:'≈ 3 минуты'},
     {id:'typing',icon:'keyboard',title:'Напиши ответ',desc:'Вспомни слово без подсказок.',tag:'Проверь себя',time:'≈ 5 минут'},
     {id:'match',icon:'match',title:'Найди пару',desc:'Соедини слова и их переводы.',tag:'Игра на память',time:'≈ 2 минуты'},
   ];
@@ -138,73 +138,117 @@
   function readSettings() {if($('#practice-deck')) settings={deck:$('#practice-deck').value,direction:$('#practice-direction').value,count:Number($('#practice-count').value)};}
   function startSession(mode, specificIds) {
     readSettings();
-    const available=data.words.filter(w=>(settings.deck==='all'||w.deck===settings.deck)&&(!specificIds||specificIds.includes(w.id)));
-    if(!available.length) {toast('Сначала добавь слова для этой тренировки.'); openWords(); return;}
-    const pool=C.uniquePrompts(C.queue(available,Date.now(),available.length),settings.direction);
-    if(mode==='match' && pool.length<2) {toast('Для поиска пар нужны хотя бы две разные подсказки. Начнём с карточек.'); mode='cards';}
-    if(mode==='choice' && new Set(pool.map(w=>(settings.direction==='de-ru'?w.ru:w.de).trim())).size<2) {toast('Для выбора нужны хотя бы два разных точных ответа. Начнём с карточек.'); mode='cards';}
-    const selected=shuffle(pool.slice(0,mode==='match'?Math.min(12,settings.count):settings.count));
-    session={mode,ids:selected.map(w=>w.id),index:0,answers:[],start:Date.now(),direction:settings.direction,pool,checked:false,flipped:false,finished:false,missed:[],correct:0,matchDone:[],matchRightDone:[],matchWrong:[],selected:null,matchPage:0};
+    const available=data.words.filter(w=>settings.deck==='all'||w.deck===settings.deck);
+    const groups=C.practiceGroups(available,settings.direction,Date.now(),mode==='match'?Math.min(12,settings.count):settings.count,specificIds);
+    if(!groups.length) {toast('Сначала добавь слова для этой тренировки.'); openWords(); return;}
+    const ids=groups.flatMap(group=>group.words.map(word=>word.id));
+    if(mode==='match'&&ids.length<2) {toast('Для поиска пар нужны хотя бы две пары. Начнём с карточек.');mode='cards';}
+    if(mode==='choice'&&groups.every(group=>group.meanings.length===1)&&new Set(available.map(w=>(settings.direction==='de-ru'?w.ru:w.de).trim())).size<2) {toast('Для выбора нужны разные ответы. Начнём с карточек.');mode='cards';}
+    session={mode,groups:shuffle(groups),ids,index:0,answers:[],start:Date.now(),direction:settings.direction,pool:available,checked:false,flipped:false,finished:false,missed:[],correct:0,rated:{},choices:[],typed:[],matchDone:[],matchRightDone:[],matchUsedPairs:[],matchWrongLeft:[],selected:null,matchPage:0};
+    session.matchBatches=C.matchBatches(session.groups);
     page='practice';history.replaceState(null,'','#practice');render();window.scrollTo({top:0,behavior:'instant'});
   }
-  const currentWord = () => data.words.find(w=>w.id===session?.ids[session.index]);
+  const currentGroup = () => session?.groups[session.index];
+  const currentWord = () => currentGroup()?.words[0];
   const promptOf = w => session.direction==='de-ru'?w.de:w.ru;
   const answerOf = w => session.direction==='de-ru'?w.ru:w.de;
-  function sessionHeader() {const m=modes.find(m=>m.id===session.mode), done=session.mode==='match'?session.matchDone.length:session.index;return `<div class="session-top"><div class="session-title"><button class="icon-button" data-action="quit-session" aria-label="Выйти из тренировки">${ico('back')}</button><h2>${m.title}</h2></div><span class="session-count">${Math.min(done+1,session.ids.length)} / ${session.ids.length} · ${session.direction==='de-ru'?'DE → RU':'RU → DE'}</span></div><div class="session-progress" aria-label="Выполнено ${done} из ${session.ids.length}"><i style="width:${done/session.ids.length*100}%"></i></div>`;}
+  function sessionHeader() {
+    const mode=modes.find(m=>m.id===session.mode),done=session.answers.length;
+    const question=session.mode==='match'?`Раунд ${session.matchPage+1} / ${session.matchBatches.length}`:`Вопрос ${Math.min(session.index+1,session.groups.length)} / ${session.groups.length}`;
+    return `<div class="session-top"><div class="session-title"><button class="icon-button" data-action="quit-session" aria-label="Выйти из тренировки">${ico('back')}</button><h2>${mode.title}</h2></div><span class="session-count">${question} · ${done} / ${session.ids.length} пар · ${session.direction==='de-ru'?'DE → RU':'RU → DE'}</span></div><div class="session-progress" aria-label="Проверено ${done} из ${session.ids.length} пар"><i style="width:${done/session.ids.length*100}%"></i></div>`;
+  }
   function sessionView() {
     if(session.mode==='match') return matchView();
-    const w=currentWord();if(!w) {session.finished=true;return resultsView();}
-    let controls='';
-    if(session.mode==='cards') controls=session.flipped?`<div class="flash-actions"><button class="button secondary" data-rate="wrong">${ico('close')} Пока не помню</button><button class="button primary" data-rate="correct">${ico('check')} Помню</button></div>`:`<div class="flash-actions"><button class="button primary" data-action="flip">Показать перевод ${ico('arrow')}</button></div>`;
-    if(session.mode==='choice') {
-      if(!session.options) {const seen=new Set([answerOf(w).trim()]); const distractors=shuffle(session.pool).map(answerOf).filter(value=>{const key=value.trim(); if(seen.has(key))return false; seen.add(key);return true;}).slice(0,3); session.options=shuffle([answerOf(w),...distractors]);}
-      controls=`<div class="choice-grid">${session.options.map((a,i)=>`<button class="choice-button ${session.checked?(C.checkAnswer(a,answerOf(w))?'correct':i===session.chosen?'incorrect':''):''}" data-choice="${i}" ${session.checked?'disabled':''}><span class="choice-number">${i+1}</span>${esc(a)}</button>`).join('')}</div>`;
+    const group=currentGroup();if(!group) {session.finished=true;return resultsView();}
+    const w=currentWord(),many=group.meanings.length>1;
+    let controls='',revealed='';
+    if(session.mode==='cards') {
+      if(session.flipped) {
+        revealed=`<div class="meaning-ratings">${group.meanings.map((meaning,i)=>`<div class="meaning-rating"><div class="flip-answer">${esc(meaning.text)}</div><div class="flash-actions"><button class="button secondary small" data-rate="wrong" data-meaning="${i}" ${typeof session.rated[i]==='boolean'?'disabled':''}>${ico('close')} ${session.rated[i]===false?'Отметил: не помню':'Пока не помню'}</button><button class="button primary small" data-rate="correct" data-meaning="${i}" ${typeof session.rated[i]==='boolean'?'disabled':''}>${ico('check')} ${session.rated[i]===true?'Отметил: помню':'Помню'}</button></div></div>`).join('')}</div>`;
+      } else controls=`<div class="flash-actions"><button class="button primary" data-action="flip">Показать ${many?'все значения':'перевод'} ${ico('arrow')}</button></div>`;
     }
-    if(session.mode==='typing') controls=`<form class="typing-form" id="typing-form"><input id="typing-answer" name="answer" aria-label="Ваш перевод" placeholder="${session.direction==='de-ru'?'Напиши перевод…':'Schreib das Wort…'}" value="${esc(session.typed||'')}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" maxlength="300" required ${session.checked?'disabled':''}><button class="button primary" ${session.checked?'disabled':''}>Проверить ${ico('check')}</button></form>${session.direction==='ru-de'&&!session.checked?'<div class="umlaut-keys" aria-label="Немецкие буквы">'+['ä','ö','ü','ß'].map(c=>`<button data-char="${c}" type="button">${c}</button>`).join('')+'</div>':''}`;
-    const feedback=session.checked?`<div class="feedback ${session.lastCorrect?'':'wrong'}" role="status"><div><strong>${session.lastCorrect?'Richtig! Всё верно.':'Ничего, запомним вместе.'}</strong><p>${session.lastCorrect?'Ещё один маленький шаг вперёд.':`Правильный ответ: ${esc(answerOf(w))}`}</p></div><button class="button primary" data-action="next">${session.index+1===session.ids.length?'Результат':'Дальше'} ${ico('arrow')}</button></div>`:'';
-    return sessionHeader()+`<div class="question-wrap"><div class="question-card ${session.flipped?'flipped':''}"><span class="eyebrow">${session.direction==='de-ru'?'СЛОВО НА НЕМЕЦКОМ':'ВСПОМНИ ПО-НЕМЕЦКИ'}</span>${session.direction==='de-ru'?`<button class="word-sound" data-speak="${esc(w.id)}" aria-label="Послушать слово">${ico('sound')}</button>`:''}<h2>${esc(promptOf(w))}</h2>${session.flipped?`<div class="flip-answer">${esc(answerOf(w))}</div>`:'<p class="question-hint">Какой перевод ты сохранил для этого слова?</p>'}</div>${controls}${feedback}<p class="session-tip">${session.mode==='cards'?'Вспомни весь сохранённый перевод. Потом проверь себя.':session.mode==='typing'?'Введи весь текст точно как в словаре: важны регистр, буквы, знаки и пробелы внутри. Пробелы по краям не учитываются.': 'Выбери точный перевод из своей пары. Клавиши 1–4 — ответ, Enter — дальше.'}</p></div>`;
+    if(session.mode==='choice') {
+      if(!session.options) {
+        const expected=group.meanings.map(meaning=>meaning.text),seen=new Set(expected.map(text=>text.trim()));
+        const distractors=shuffle(session.pool).map(answerOf).filter(text=>{const key=text.trim();if(seen.has(key))return false;seen.add(key);return true;}).slice(0,3);
+        session.options=shuffle([...expected,...distractors]);
+      }
+      controls=`${many?`<p class="group-instructions">Найди все ${group.meanings.length} сохранённых значений. Можно отметить не больше ${group.meanings.length}; забытые значения оставь невыбранными. Выбрано: ${session.choices.length}.</p>`:''}<div class="choice-grid">${session.options.map((text,i)=>{
+        const correct=group.meanings.some(meaning=>C.checkAnswer(text,meaning.text));
+        return `<button class="choice-button ${session.choices.includes(i)?'selected':''} ${session.checked?(correct?'correct':session.choices.includes(i)?'incorrect':''):''}" data-choice="${i}" ${many?`aria-pressed="${session.choices.includes(i)}"`:''} ${session.checked?'disabled':''}><span class="choice-number">${i+1}</span>${esc(text)}</button>`;
+      }).join('')}</div>${many&&!session.checked?`<button class="button primary group-check" data-action="check-choices">${session.choices.length?'Проверить выбранные':'Не помню значения'} ${ico('check')}</button>`:''}`;
+    }
+    if(session.mode==='typing') controls=`${many?`<p class="group-instructions">Вспомни все ${group.meanings.length} сохранённых значений. Каждое — в отдельном поле, порядок любой. Забытое значение можно оставить пустым.</p>`:''}<form class="typing-form ${many?'multi':''}" id="typing-form"><div class="typing-fields">${group.meanings.map((meaning,i)=>`<input id="${i?'typing-answer-'+i:'typing-answer'}" data-typing-index="${i}" name="answer" aria-label="${many?'Значение '+(i+1):'Ваш перевод'}" placeholder="${many?'Значение '+(i+1):session.direction==='de-ru'?'Напиши перевод…':'Schreib das Wort…'}" value="${esc(session.typed[i]||'')}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" maxlength="300" ${many?'':'required'} ${session.checked?'disabled':''}>`).join('')}</div><button class="button primary" ${session.checked?'disabled':''}>Проверить ${ico('check')}</button></form>${session.direction==='ru-de'&&!session.checked?'<div class="umlaut-keys" aria-label="Немецкие буквы">'+['ä','ö','ü','ß'].map(char=>`<button data-char="${char}" type="button">${char}</button>`).join('')+'</div>':''}`;
+    const feedback=session.checked?`<div class="feedback ${session.lastCorrect?'':'wrong'}" role="status"><div><strong>${session.lastCorrect?'Richtig! Все значения верны.':'Проверим каждое значение.'}</strong><p>${session.lastCorrect?'Каждая пара учтена отдельно.':group.meanings.map(meaning=>`${session.groupResults.filter(result=>meaning.words.some(word=>word.id===result.id)).every(result=>result.correct)?'✓':'○'} ${esc(meaning.text)}`).join('\n')}</p></div><button class="button primary" data-action="next">${session.index+1===session.groups.length?'Результат':'Дальше'} ${ico('arrow')}</button></div>`:'';
+    return sessionHeader()+`<div class="question-wrap"><div class="question-card ${session.flipped?'flipped':''}"><span class="eyebrow">${session.direction==='de-ru'?'СЛОВО НА НЕМЕЦКОМ':'ВСПОМНИ ПО-НЕМЕЦКИ'}</span>${session.direction==='de-ru'?`<button class="word-sound" data-speak="${esc(w.id)}" aria-label="Послушать слово">${ico('sound')}</button>`:''}<h2>${esc(group.prompt)}</h2>${many?`<span class="meaning-count">${group.meanings.length} сохранённых значений</span>`:''}${revealed||'<p class="question-hint">'+(many?'Вспомни все значения, которые ты ввёл.':'Какой перевод ты сохранил для этого слова?')+'</p>'}</div>${controls}${feedback}<p class="session-tip">${session.mode==='cards'?'Отметь отдельно, какие значения помнишь.':session.mode==='typing'?'Вводи каждый сохранённый текст целиком. Важны регистр, буквы, знаки и пробелы внутри; пробелы по краям не учитываются.':'Выбирай только точные значения из своего словаря. Каждый смысл оценивается отдельно.'}</p></div>`;
   }
   function record(w,correct) {
-    const pos=data.words.findIndex(x=>x.id===w.id);if(pos<0)return;
+    const pos=data.words.findIndex(word=>word.id===w.id);if(pos<0||session.answers.some(answer=>answer.id===w.id))return;
     const now=Date.now();data.words[pos]=C.applyAnswer(data.words[pos],correct,now);data.history.push({id:w.id,correct,at:now,date:C.dateKey(new Date(now)),mode:session.mode});
     session.answers.push({id:w.id,correct});if(correct)session.correct++;else if(!session.missed.includes(w.id))session.missed.push(w.id);
     persist();headerUpdate();
   }
-  function answer(correct) {if(!session||session.checked)return;const w=currentWord();if(!w)return;session.checked=true;session.lastCorrect=correct;record(w,correct);render(); if(session.mode!=='cards')setTimeout(()=>$('[data-action="next"]')?.focus(),50);}
-  function nextQuestion() {if(!session?.checked)return;session.index++;session.checked=false;session.flipped=false;session.options=null;session.chosen=null;session.typed='';if(session.index>=session.ids.length)session.finished=true;render();if(session.mode==='typing'&&!session.finished)setTimeout(()=>$('#typing-answer')?.focus(),30);}
+  function finishGroup(results,alreadyRecorded=false) {
+    if(!session||session.checked)return;
+    if(!alreadyRecorded)results.forEach(result=>{const word=data.words.find(word=>word.id===result.id);if(word)record(word,result.correct);});
+    session.groupResults=results;session.checked=true;session.lastCorrect=results.every(result=>result.correct);render();
+    setTimeout(()=>$('[data-action="next"]')?.focus(),50);
+  }
+  function submitTyped(responses) {
+    if(!session||session.checked)return;
+    session.typed=responses;finishGroup(C.gradeGroup(currentGroup(),responses));
+  }
+  function rateMeaning(index,correct) {
+    if(!session||session.checked||typeof session.rated[index]==='boolean')return;
+    const meaning=currentGroup()?.meanings[index];if(!meaning)return;
+    session.rated[index]=correct;meaning.words.forEach(word=>record(word,correct));
+    if(Object.keys(session.rated).length===currentGroup().meanings.length)finishGroup(currentGroup().meanings.flatMap((item,i)=>item.words.map(word=>({id:word.id,correct:session.rated[i]}))),true);
+    else render();
+  }
+  function chooseOption(index) {
+    if(!session||session.checked||!session.options[index])return;
+    const group=currentGroup();
+    if(group.meanings.length===1) {session.choices=[index];finishGroup(C.gradeGroup(group,[session.options[index]]));return;}
+    if(!session.choices.includes(index)&&session.choices.length>=group.meanings.length){toast(`Можно выбрать не больше ${group.meanings.length} значений. Сначала сними лишний вариант.`);return;}
+    session.choices=session.choices.includes(index)?session.choices.filter(value=>value!==index):[...session.choices,index];render();
+  }
+  function submitChoices() {
+    if(!session||session.checked)return;
+    finishGroup(C.gradeChoices(currentGroup(),session.choices.map(index=>session.options[index])));
+  }
+  function nextQuestion() {
+    if(!session?.checked)return;
+    session.index++;session.checked=false;session.flipped=false;session.options=null;session.choices=[];session.rated={};session.typed=[];session.groupResults=null;
+    if(session.index>=session.groups.length)session.finished=true;
+    render();if(session.mode==='typing'&&!session.finished)setTimeout(()=>$('#typing-answer')?.focus(),30);
+  }
   function matchView() {
-    if(!session.matchBatch) {
-      session.matchBatch=session.ids.slice(session.matchPage*4,(session.matchPage+1)*4);
-      session.matchRight=shuffle(session.matchBatch);
-      session.matchRightDone=[];
-    }
-    const tile=(id,side)=>{const w=data.words.find(x=>x.id===id);const matched=(side==='left'?session.matchDone:session.matchRightDone).includes(id);return `<button class="match-tile ${matched?'matched':''} ${session.selected?.id===id&&session.selected?.side===side?'selected':''}" data-match="${esc(id)}" data-side="${side}" ${matched?'disabled':''}>${esc(side==='left'?promptOf(w):answerOf(w))}</button>`;};
-    return sessionHeader()+`<p class="match-instructions">Соедини слово с точным переводом, который ты сохранил для него.</p><div class="match-grid"><div class="match-column">${session.matchBatch.map(id=>tile(id,'left')).join('')}</div><div class="match-column">${session.matchRight.map(id=>tile(id,'right')).join('')}</div></div><p class="session-tip" aria-live="polite">${session.matchDone.length} пар найдено · ${session.matchErrors||0} ошибок</p>`;
+    if(!session.matchBatch) {session.matchBatch=session.matchBatches[session.matchPage];session.matchRight=shuffle(session.matchBatch);session.matchRightDone=[];}
+    const tile=(id,side)=>{const word=data.words.find(word=>word.id===id),matched=(side==='left'?session.matchDone:session.matchRightDone).includes(id);return `<button class="match-tile ${matched?'matched':''} ${session.selected?.id===id&&session.selected?.side===side?'selected':''}" data-match="${esc(id)}" data-side="${side}" ${matched?'disabled':''}>${esc(side==='left'?promptOf(word):answerOf(word))}</button>`;};
+    return sessionHeader()+`<p class="match-instructions">Найди все введённые пары. У одинакового слова может быть несколько точных значений.</p><div class="match-grid"><div class="match-column">${session.matchBatch.map(id=>tile(id,'left')).join('')}</div><div class="match-column">${session.matchRight.map(id=>tile(id,'right')).join('')}</div></div><p class="session-tip" aria-live="polite">${session.matchUsedPairs.length} пар найдено · ${session.matchErrors||0} ошибок${session.matchNotice?'<br>'+session.matchNotice:''}</p>`;
   }
   function matchSelect(id,side) {
     if(!session||session.matchBusy||(side==='left'?session.matchDone:session.matchRightDone).includes(id))return;
     if(!session.selected||session.selected.side===side) {session.selected={id,side};render();return;}
-    const left=side==='left'?id:session.selected.id, right=side==='right'?id:session.selected.id;
-    const leftWord=data.words.find(w=>w.id===left), rightWord=data.words.find(w=>w.id===right);
-    const correct=C.checkAnswer(answerOf(rightWord),answerOf(leftWord));
-    if(correct) {
-      session.matchDone.push(left);
-      session.matchRightDone.push(right);
-      if(!session.matchWrong.includes(left))record(leftWord,true);
-      session.selected=null;
-      if(session.matchBatch.every(x=>session.matchDone.includes(x))) {
-        if(session.matchDone.length===session.ids.length)session.finished=true;
+    const left=side==='left'?id:session.selected.id,right=side==='right'?id:session.selected.id,leftWord=data.words.find(word=>word.id===left),rightWord=data.words.find(word=>word.id===right);
+    const candidates=session.matchBatch.map(pairId=>data.words.find(word=>word.id===pairId)).filter(word=>C.checkAnswer(promptOf(word),promptOf(leftWord))&&C.checkAnswer(answerOf(word),answerOf(rightWord)));
+    const found=candidates.find(word=>!session.matchUsedPairs.includes(word.id));
+    if(found) {
+      session.matchDone.push(left);session.matchRightDone.push(right);session.matchUsedPairs.push(found.id);
+      record(found,!session.matchWrongLeft.includes(left));session.selected=null;session.matchNotice='';
+      if(session.matchBatch.every(pairId=>session.matchDone.includes(pairId))) {
+        if(session.matchUsedPairs.length===session.ids.length)session.finished=true;
         else {session.matchPage++;session.matchBatch=null;}
       }
-      render();
-    } else {
-      session.matchErrors=(session.matchErrors||0)+1;
-      if(!session.matchWrong.includes(left)) {session.matchWrong.push(left);record(leftWord,false);}
-      session.matchBusy=true;
-      const activeSession=session;
-      $$('[data-match]').filter(e=>(e.dataset.match===left&&e.dataset.side==='left')||(e.dataset.match===right&&e.dataset.side==='right')).forEach(e=>e.classList.add('error'));
-      setTimeout(()=>{if(session!==activeSession)return;session.matchBusy=false;session.selected=null;render();},650);
+      render();return;
     }
+    if(candidates.length) {session.selected=null;session.matchNotice='Это значение уже найдено. Найди оставшиеся пары.';render();return;}
+    session.matchErrors=(session.matchErrors||0)+1;
+    if(!session.matchWrongLeft.includes(left))session.matchWrongLeft.push(left);
+    session.matchBusy=true;session.matchNotice='Такой точной пары в твоём словаре нет.';
+    const activeSession=session;
+    $$('[data-match]').filter(element=>(element.dataset.match===left&&element.dataset.side==='left')||(element.dataset.match===right&&element.dataset.side==='right')).forEach(element=>element.classList.add('error'));
+    setTimeout(()=>{if(session!==activeSession)return;session.matchBusy=false;session.selected=null;render();},650);
   }
   function resultsView() {
     const count=session.ids.length, correct=session.correct, pct=Math.round(correct/count*100), minutes=Math.max(1,Math.ceil((Date.now()-session.start)/60000));
@@ -217,18 +261,26 @@
     return `<div class="intro-row"><div><h1>Каждое слово — твой прогресс</h1><p>Посмотри, что уже получается и чему уделить внимание.</p></div><button class="button secondary" data-action="explain">${ico('help')} Как считаем</button></div><div class="progress-top"><section class="progress-card"><h2>Твой словарь в памяти</h2><p>Выучено — 4 успешных повторения с интервалами</p><div class="mastery-content"><div class="donut" style="--percent:${percent}"><div class="donut-text"><strong>${percent}%</strong><span>уже выучено</span></div></div><div class="legend"><div><span><i></i>Выучено</span><strong>${m.mastered}</strong></div><div><span><i></i>В процессе</span><strong>${m.learning}</strong></div><div><span><i></i>Новые слова</span><strong>${m.newCount}</strong></div></div></div></section><section class="progress-card"><h2>Понемногу каждый день</h2><p>Количество проверенных ответов за 7 дней</p><div class="activity-chart" role="img" aria-label="${days.map(d=>d.label+': '+d.count+' ответов').join(', ')}">${days.map(d=>`<div class="chart-column ${d.today?'today':''}"><span class="chart-number">${d.count}</span><div class="chart-bar" style="height:${Math.max(3,d.count/max*85)}px"></div><span class="day-name">${d.label}</span></div>`).join('')}</div></section></div><div class="progress-grid"><div class="metric-card"><span>Общая точность</span><strong>${data.history.length?m.accuracy+'%':'—'}</strong><small>По всем проверенным ответам</small></div><div class="metric-card"><span>Ответов за сегодня</span><strong>${m.today}</strong><small>${m.todayWords} разных слов</small></div><div class="metric-card"><span>Дней подряд</span><strong>${C.streak(data.history)}</strong><small>Твоя привычка учить немецкий</small></div></div><div class="progress-note">${ico('leaf')}<p>${m.due?`<strong>${m.due} слов пора повторить.</strong> Короткая тренировка поможет освежить их в памяти.`:m.total?'<strong>Хороший момент для новых слов.</strong> Тренировки со временем покажут, что уже закрепилось.':'<strong>Начни со своего словаря.</strong> Добавь слова, которые хочешь запомнить.'}</p><button class="text-link" data-action="quick-start">Потренируемся ${ico('arrow')}</button></div><div class="section-head"><div><h2>Нужно чуть больше внимания</h2><p>Слова, в которых ты ошибался. Сначала — самые сложные.</p></div></div>${tableShell(false)}`;
   }
   function openWords(id,bulk=false) {
-    const form=$('#word-form');form.reset();form.elements.id.value='';$('#word-dialog-title').textContent=id?'Изменим слово':'Добавим новые слова';
+    const form=$('#word-form');form.reset();$('#meaning-inputs').innerHTML=meaningField();$('#add-meaning').hidden=!!id;form.elements.id.value='';$('#word-dialog-title').textContent=id?'Изменим слово':'Добавим новые слова';
     $('#bulk-form').reset();$('#import-feedback').textContent='';
     const w=data.words.find(w=>w.id===id);if(w){form.elements.id.value=w.id;form.elements.de.value=w.de;form.elements.ru.value=w.ru;form.elements.deck.value=w.deck;}
     $('#deck-names').innerHTML=decks().map(d=>`<option value="${esc(d)}"></option>`).join('');
     $('.modal-tabs').hidden=!!id;switchTab(bulk?'bulk':'single');showDialog('word-dialog');
     setTimeout(()=>{if(bulk)$('#bulk-form textarea').focus();else form.elements.de.focus();},50);
   }
+  function meaningField(extra=false) {return `<div class="meaning-input-row"><label>${extra?'Ещё значение':'Перевод на русский'}<input name="ru" placeholder="${extra?'Например, скамья':'Например, банк'}" required maxlength="240" autocomplete="off"></label>${extra?`<button type="button" class="icon-button" data-action="remove-meaning" aria-label="Удалить это поле значения">${ico('close')}</button>`:''}</div>`;}
   function switchTab(tab) {$('#word-form').hidden=tab!=='single';$('#bulk-form').hidden=tab!=='bulk';$$('[data-tab]').forEach(e=>e.classList.toggle('active',e.dataset.tab===tab));}
   function addMany(words) {
     const known=new Set(data.words.map(w=>C.pairKey(w.de,w.ru)));let added=0,duplicates=0;
     for(const w of words){const key=C.pairKey(w.de,w.ru);if(known.has(key)){duplicates++;continue;}if(data.words.length>=10000)break;known.add(key);data.words.push(w);added++;}
     persist();return {added,duplicates};
+  }
+  function addMeanings(de,meanings,deck) {
+    if(!de.trim()||!meanings.length||meanings.some(value=>!value.trim()))return {error:'empty'};
+    const words=meanings.map(value=>C.makeWord(de,value,deck)),known=new Set(data.words.map(word=>C.pairKey(word.de,word.ru)));
+    const needed=new Set(words.map(word=>C.pairKey(word.de,word.ru)).filter(key=>!known.has(key))).size;
+    if(data.words.length+needed>10000)return {error:'capacity',free:10000-data.words.length};
+    return addMany(words);
   }
   function exportData() {
     const blob=new Blob([JSON.stringify({...data,exportedAt:new Date().toISOString()},null,2)],{type:'application/json'}),url=URL.createObjectURL(blob),a=document.createElement('a');
@@ -247,6 +299,8 @@
     const action=e.target.closest('[data-action]')?.dataset.action;
     if(action) {
       if(action==='add')openWords();
+      if(action==='add-meaning'){$('#meaning-inputs').insertAdjacentHTML('beforeend',meaningField(true));$$('#meaning-inputs input').at(-1)?.focus();}
+      if(action==='remove-meaning')e.target.closest('.meaning-input-row')?.remove();
       if(action==='import')openWords(null,true);
       if(action==='explain')showDialog('info-dialog');
       if(action==='export')exportData();
@@ -254,6 +308,7 @@
       if(action==='quick-start'){settings.deck='all';startSession('choice');}
       if(action==='flip'&&session){session.flipped=true;render();}
       if(action==='next')nextQuestion();
+      if(action==='check-choices')submitChoices();
       if(action==='quit-session')navigate('practice');
       if(action==='finish'){session=null;search='';filter='all';deckFilter='all';setPage('overview');}
       if(action==='retry'&&session){const ids=[...session.missed],mode=session.mode;startSession(mode,ids);}
@@ -261,8 +316,8 @@
       return;
     }
     const mode=e.target.closest('[data-mode]');if(mode){startSession(mode.dataset.mode);return;}
-    const rate=e.target.closest('[data-rate]');if(rate&&session){answer(rate.dataset.rate==='correct');nextQuestion();return;}
-    const choice=e.target.closest('[data-choice]');if(choice&&session){session.chosen=Number(choice.dataset.choice);answer(C.checkAnswer(session.options[session.chosen],answerOf(currentWord())));return;}
+    const rate=e.target.closest('[data-rate]');if(rate&&session){rateMeaning(Number(rate.dataset.meaning),rate.dataset.rate==='correct');return;}
+    const choice=e.target.closest('[data-choice]');if(choice&&session){chooseOption(Number(choice.dataset.choice));return;}
     const match=e.target.closest('[data-match]');if(match){matchSelect(match.dataset.match,match.dataset.side);return;}
     const edit=e.target.closest('[data-edit]');if(edit){openWords(edit.dataset.edit);return;}
     const del=e.target.closest('[data-delete]');if(del){const w=data.words.find(w=>w.id===del.dataset.delete);if(w)confirmAction('Удалить слово?',`«${w.de}» и его прогресс будут удалены из словаря. История занятий останется.`,()=>{data.words=data.words.filter(x=>x.id!==w.id);persist();render();toast('Слово удалено.');});return;}
@@ -270,18 +325,19 @@
     const tab=e.target.closest('[data-tab]');if(tab){switchTab(tab.dataset.tab);return;}
     const chip=e.target.closest('[data-filter]');if(chip){filter=chip.dataset.filter;tablePage=0;render();return;}
     const tp=e.target.closest('[data-table-page]');if(tp){tablePage=Math.max(0,Number(tp.dataset.tablePage));renderTable();return;}
-    const char=e.target.closest('[data-char]');if(char){const input=$('#typing-answer');if(input){input.setRangeText(char.dataset.char,input.selectionStart,input.selectionEnd,'end');input.focus();}return;}
+    const char=e.target.closest('[data-char]');if(char){const input=$(`[data-typing-index="${typingFocus}"]`)||$('#typing-answer');if(input){input.setRangeText(char.dataset.char,input.selectionStart,input.selectionEnd,'end');input.focus();}return;}
   });
   document.addEventListener('input',e=>{if(e.target.id==='word-search'){search=e.target.value;tablePage=0;renderTable();}});
+  document.addEventListener('focusin',e=>{if(e.target.dataset.typingIndex!==undefined)typingFocus=Number(e.target.dataset.typingIndex);});
   document.addEventListener('change',e=>{if(e.target.id==='deck-filter'){deckFilter=e.target.value;tablePage=0;renderTable();}if(e.target.id.startsWith('practice-'))readSettings();});
   document.addEventListener('submit',e=>{
-    if(e.target.id==='typing-form'){e.preventDefault();if(!session||session.checked)return;session.typed=e.target.elements.answer.value;answer(C.checkAnswer(session.typed,answerOf(currentWord())));}
+    if(e.target.id==='typing-form'){e.preventDefault();if(!session||session.checked)return;submitTyped($$('[name="answer"]',e.target).map(input=>input.value));}
   });
   $('#word-form').addEventListener('submit',e=>{
-    e.preventDefault();const f=e.target,de=f.elements.de.value.trim(),ru=f.elements.ru.value.trim(),deck=f.elements.deck.value.trim()||'Мои слова',id=f.elements.id.value;if(!de||!ru)return;
+    e.preventDefault();const f=e.target,de=f.elements.de.value.trim(),meanings=$$('[name="ru"]',f).map(input=>input.value.trim()),ru=meanings[0],deck=f.elements.deck.value.trim()||'Мои слова',id=f.elements.id.value;if(!de||!meanings.length||meanings.some(value=>!value)){toast('Заполни каждое значение или удали лишнее поле.');return;}
     const existing=data.words.find(w=>w.id===id);
     if(existing){const changed=existing.de!==de||existing.ru!==ru;Object.assign(existing,changed?{...C.makeWord(de,ru,deck),id:existing.id,createdAt:existing.createdAt}:{deck});persist();toast(changed?'Слово обновлено. Прогресс сброшен для нового перевода.':'Набор обновлён.');}
-    else{const result=addMany([C.makeWord(de,ru,deck)]);if(!result.added){toast('Такое слово с этим переводом уже есть или словарь заполнен.');return;}toast('Слово добавлено. Ein kleiner Schritt!');}
+    else{const result=addMeanings(de,meanings,deck);if(result.error==='capacity'){toast(`Для всех значений не хватает места. Свободных пар: ${result.free}. Удали лишние поля или освободи место.`);return;}if(result.error||!result.added){toast('Такие пары уже есть или поля не заполнены.');return;}toast(`Сохранено точных пар: ${result.added}.${result.duplicates?' Уже были в словаре: '+result.duplicates+'.':''}`);}
     $('#word-dialog').close();tablePage=0;render();
   });
   $('#bulk-form').addEventListener('submit',e=>{

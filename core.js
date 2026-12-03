@@ -5,9 +5,48 @@
   const normalize = value => String(value).normalize('NFKC').toLowerCase().replace(/ё/g, 'е').replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue').replace(/ß/g, 'ss').replace(/[.!?…]+$/g, '').replace(/\s+/g, ' ').trim();
   const checkAnswer = (answer, expected) => String(answer).trim() === String(expected).trim();
   const pairKey = (de, ru) => JSON.stringify([String(de).trim(), String(ru).trim()]);
-  function uniquePrompts(words, direction = 'de-ru') {
-    const field = direction === 'de-ru' ? 'de' : 'ru', seen = new Set();
-    return words.filter(word => {const key = word[field].trim(); if (seen.has(key)) return false; seen.add(key); return true;});
+  function groupWords(words, direction = 'de-ru') {
+    const promptField = direction === 'de-ru' ? 'de' : 'ru', answerField = direction === 'de-ru' ? 'ru' : 'de', groups = new Map();
+    for (const word of words) {
+      const key = word[promptField].trim();
+      if (!groups.has(key)) groups.set(key, {prompt:word[promptField], words:[], meanings:[]});
+      const group = groups.get(key), answer = word[answerField].trim();
+      group.words.push(word);
+      let meaning = group.meanings.find(item => item.text.trim() === answer);
+      if (!meaning) {meaning = {text:word[answerField], words:[]}; group.meanings.push(meaning);}
+      meaning.words.push(word);
+    }
+    return [...groups.values()];
+  }
+  function practiceGroups(words, direction = 'de-ru', now = Date.now(), limit = 10, specificIds) {
+    const requested = specificIds ? new Set(specificIds) : null;
+    const groups = groupWords(queue(words, now, words.length), direction).filter(group => !requested || group.words.some(word => requested.has(word.id)));
+    const selected = []; let count = 0;
+    for (const group of groups) {if (count >= limit) break; selected.push(group); count += group.words.length;}
+    return selected;
+  }
+  function gradeGroup(group, responses) {
+    const remaining = responses.map(response => String(response).trim());
+    return group.meanings.flatMap(meaning => {
+      const index = remaining.indexOf(meaning.text.trim()), correct = index >= 0;
+      if (correct) remaining.splice(index, 1);
+      return meaning.words.map(word => ({id:word.id, correct}));
+    });
+  }
+  function gradeChoices(group, responses) {
+    const expected = new Set(group.meanings.map(meaning => meaning.text.trim()));
+    if (responses.length > expected.size || new Set(responses.map(value => String(value).trim())).size !== responses.length) return group.words.map(word => ({id:word.id, correct:false}));
+    return gradeGroup(group, responses);
+  }
+  function matchBatches(groups, limit = 4) {
+    const batches = []; let current = [];
+    for (const group of groups) {
+      if (current.length && current.length + group.words.length > limit) {batches.push(current); current = [];}
+      current.push(...group.words.map(word => word.id));
+      if (current.length >= limit) {batches.push(current); current = [];}
+    }
+    if (current.length) batches.push(current);
+    return batches;
   }
   const status = word => word.level >= 4 ? 'mastered' : word.attempts ? 'learning' : 'new';
   const dateKey = (date = new Date()) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
@@ -107,7 +146,7 @@
     }
     return data.history.every(h => h && typeof h.id === 'string' && typeof h.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(h.date) && typeof h.correct === 'boolean' && finite(h.at));
   }
-  const api = {DAY, HOUR, intervals, normalize, checkAnswer, pairKey, uniquePrompts, status, dateKey, applyAnswer, makeWord, parseBulk, queue, streak, validBackup};
+  const api = {DAY, HOUR, intervals, normalize, checkAnswer, pairKey, groupWords, practiceGroups, gradeGroup, gradeChoices, matchBatches, status, dateKey, applyAnswer, makeWord, parseBulk, queue, streak, validBackup};
   root.Wortly = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);
